@@ -25,17 +25,112 @@ test -x $DAEMON || exit 0
 
 NETWORK_JSON=$(jq '.' /boot/config/network.json 2>/dev/null)
 
+# --- interface selection ---------------------------------------------------
+# A device is usable for discovery when it is a real ethernet link carrying a
+# global IPv4 address. Tunnels (WireGuard, Tailscale, Netbird, tun, ppp) report
+# link/none or link/ppp and are skipped even when they hold a default route:
+# announcing an address Windows cannot reach breaks discovery instead of
+# helping, and a VPN client often installs a better-metric default route than
+# the LAN one.
+wsdd_is_lan_dev() {
+  case "$1" in
+    ''|lo|lo0) return 1 ;;
+    shim-*|docker*|br-*|veth*|virbr*|cni*|cali*|flannel*|tailscale*|wg*|wt*|zt*|\
+    nebula*|nordlynx*|proton*|mycelium*|zerotier*|tun*|tap*|ppp*|ip6tnl*|sit*|gre*|\
+    erspan*|vxlan*|dummy*)
+      return 1 ;;
+  esac
+  [ -d "/sys/class/net/$1" ] || return 1
+  ip -o link show dev "$1" 2>/dev/null | grep -q 'link/ether' || return 1
+  ip -o -4 addr show dev "$1" scope global 2>/dev/null | grep -q 'inet '
+}
+
+# Primary interface: the device of a default route. The "dev" token is matched
+# by name, not by field position, because "default dev wg0 scope link" has no
+# interface at all in field 5.
+wsdd_primary_iface() {
+  for candidate in $(ip -o -4 route show default 2>/dev/null \
+      | awk '{for (i = 1; i <= NF; i++) if ($i == "dev") {print $(i + 1); break}}'); do
+    if wsdd_is_lan_dev "$candidate" ; then
+      echo "$candidate"
+      return 0
+    fi
+  done
+  return 1
+}
+
+# Every other real LAN interface, so the host stays discoverable on each segment
+# it is attached to (a management bridge plus a storage bridge, for instance).
+# wsddn accepts --interface more than once for exactly this case.
+wsdd_all_ifaces() {
+  for dev in $(ls /sys/class/net 2>/dev/null); do
+    if wsdd_is_lan_dev "$dev" ; then
+      echo "$dev"
+    fi
+  done
+  return 0
+}
+
+# Boot fallback that needs no live link: the interface carrying the configured
+# default gateway, then a VLAN that does, then the bridge holding eth0.
+wsdd_iface_from_config() {
+  name=$(printf '%s' "$NETWORK_JSON" | jq -r '
+    (.interfaces // [])[]
+    | select((.status // "enabled") == "enabled")
+    | select((.ipv4 // []) | any((.gateway // "") != ""))
+    | .name' 2>/dev/null | head -1)
+  if [ -z "$name" ] ; then
+    name=$(printf '%s' "$NETWORK_JSON" | jq -r '
+      (.interfaces // [])[]
+      | . as $iface
+      | (.vlans // [])[]
+      | select(((.ipv4 // []) | any((.gateway // "") != "")))
+      | "\($iface.name).\(.vlan_id)"' 2>/dev/null | head -1)
+  fi
+  if [ -z "$name" ] ; then
+    name=$(printf '%s' "$NETWORK_JSON" | jq -r --arg n "eth0" \
+      '.interfaces[] | select(.type=="bridge" and ((.interfaces // []) | any(. == $n or startswith($n + ".")))) | .name' 2>/dev/null | head -1)
+  fi
+  printf '%s' "$name"
+}
+
 case $1 in
   start)
     log_daemon_msg "Starting $DESC" $NAME
     HOSTNAME=$(jq -r '.hostname' /boot/config/system.json 2>/dev/null)
-    BRIDGED=$(echo $NETWORK_JSON | jq -r '.interfaces[] | select(.name == "eth0") | .type')
-    if [ "$BRIDGED" == "bridged" ] ; then
-      INTERFACE_NAME="br0"
-    else
-      INTERFACE_NAME="eth0"
+
+    # Primary interface, then every other LAN segment. The old code assumed the
+    # bridge for eth0 is literally named "br0", which silently binds a dead
+    # interface on a bridge+VLAN or renamed-bridge layout.
+    INTERFACE_NAME=$(wsdd_primary_iface)
+    [ -n "$INTERFACE_NAME" ] || INTERFACE_NAME=$(wsdd_iface_from_config)
+    if [ -z "$INTERFACE_NAME" ] ; then
+      BRIDGED=$(printf '%s' "$NETWORK_JSON" | jq -r '.interfaces[] | select(.name == "eth0") | .type' 2>/dev/null)
+      if [ "$BRIDGED" = "bridged" ] ; then
+        INTERFACE_NAME="br0"
+      else
+        INTERFACE_NAME="eth0"
+      fi
     fi
-    
+
+    # Booting before the bridge/VLAN exists must not bind a dead device.
+    attempt=0
+    while [ ! -d "/sys/class/net/$INTERFACE_NAME" ] && [ "$attempt" -lt 30 ]; do
+      sleep 1
+      attempt=$((attempt + 1))
+    done
+
+    INTERFACE_LIST="$INTERFACE_NAME"
+    for dev in $(wsdd_all_ifaces) ; do
+      [ "$dev" = "$INTERFACE_NAME" ] && continue
+      INTERFACE_LIST="$INTERFACE_LIST $dev"
+    done
+
+    INTERFACE_ARGS=""
+    for dev in $INTERFACE_LIST ; do
+      INTERFACE_ARGS="$INTERFACE_ARGS --interface $dev"
+    done
+
     IPV6=$(echo $NETWORK_JSON | jq -r '.interfaces | map(select((.type != "bridged") and (.ipv6 | length > 0))) | length > 0')
     if [ "${IPV6}" = "false" ] ; then
       IPV4ONLY="--ipv4only"
@@ -43,7 +138,7 @@ case $1 in
       IPV4ONLY=""
     fi
 
-    if ! start-stop-daemon --start --quiet --oknodo --pidfile $PIDFILE --exec $DAEMON -- --unixd --pid-file=$PIDFILE --log-file=$LOGFILE --smb-conf /etc/samba/smb.conf --hostname "$HOSTNAME" --interface "$INTERFACE_NAME" $IPV4ONLY ; then
+    if ! start-stop-daemon --start --quiet --oknodo --pidfile $PIDFILE --exec $DAEMON -- --unixd --pid-file=$PIDFILE --log-file=$LOGFILE --smb-conf /etc/samba/smb.conf --hostname "$HOSTNAME" $INTERFACE_ARGS $IPV4ONLY ; then
       log_end_msg 1
       exit 1
     fi
