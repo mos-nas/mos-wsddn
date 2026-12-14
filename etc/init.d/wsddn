@@ -25,13 +25,8 @@ test -x $DAEMON || exit 0
 
 NETWORK_JSON=$(jq '.' /boot/config/network.json 2>/dev/null)
 
-# --- interface selection ---------------------------------------------------
-# A device is usable for discovery when it is a real ethernet link carrying a
-# global IPv4 address. Tunnels (WireGuard, Tailscale, Netbird, tun, ppp) report
-# link/none or link/ppp and are skipped even when they hold a default route:
-# announcing an address Windows cannot reach breaks discovery instead of
-# helping, and a VPN client often installs a better-metric default route than
-# the LAN one.
+# Only real ethernet links with a global IPv4 are used for discovery. Tunnels (VPN, tun, ppp)
+# often hold the default route but Windows cannot reach them, so they are skipped.
 wsdd_is_lan_dev() {
   case "$1" in
     ''|lo|lo0) return 1 ;;
@@ -45,9 +40,7 @@ wsdd_is_lan_dev() {
   ip -o -4 addr show dev "$1" scope global 2>/dev/null | grep -q 'inet '
 }
 
-# Primary interface: the device of a default route. The "dev" token is matched
-# by name, not by field position, because "default dev wg0 scope link" has no
-# interface at all in field 5.
+# Device of a default route, picked by its "dev" token because field position varies between route formats
 wsdd_primary_iface() {
   for candidate in $(ip -o -4 route show default 2>/dev/null \
       | awk '{for (i = 1; i <= NF; i++) if ($i == "dev") {print $(i + 1); break}}'); do
@@ -59,9 +52,7 @@ wsdd_primary_iface() {
   return 1
 }
 
-# Every other real LAN interface, so the host stays discoverable on each segment
-# it is attached to (a management bridge plus a storage bridge, for instance).
-# wsddn accepts --interface more than once for exactly this case.
+# Also bind every other real LAN interface (wsddn accepts --interface repeatedly) to stay discoverable on all segments
 wsdd_all_ifaces() {
   for dev in $(ls /sys/class/net 2>/dev/null); do
     if wsdd_is_lan_dev "$dev" ; then
@@ -71,8 +62,7 @@ wsdd_all_ifaces() {
   return 0
 }
 
-# Boot fallback that needs no live link: the interface carrying the configured
-# default gateway, then a VLAN that does, then the bridge holding eth0.
+# Fallback without live link: interface (or VLAN) with a configured gateway, then the bridge holding eth0
 wsdd_iface_from_config() {
   name=$(printf '%s' "$NETWORK_JSON" | jq -r '
     (.interfaces // [])[]
@@ -99,9 +89,7 @@ case $1 in
     log_daemon_msg "Starting $DESC" $NAME
     HOSTNAME=$(jq -r '.hostname' /boot/config/system.json 2>/dev/null)
 
-    # Primary interface, then every other LAN segment. The old code assumed the
-    # bridge for eth0 is literally named "br0", which silently binds a dead
-    # interface on a bridge+VLAN or renamed-bridge layout.
+    # Primary interface, then every other LAN segment
     INTERFACE_NAME=$(wsdd_primary_iface)
     [ -n "$INTERFACE_NAME" ] || INTERFACE_NAME=$(wsdd_iface_from_config)
     if [ -z "$INTERFACE_NAME" ] ; then
